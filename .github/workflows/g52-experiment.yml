@@ -1,0 +1,108 @@
+# Experimental build for a Mali-G52 phone. UNTESTED: written from the repo's own apk.yml, not run.
+#
+# What it does: builds only libreims_vgpu.so (the Metal-to-Vulkan runtime, where the floor lives)
+# from this fork's gpu/patches, swaps it into the official iDroid release APK, and signs the
+# result with a key kept in this repository's Actions cache. It does not use apk.yml, whose `ios`
+# job needs a runner labelled xcode-27 that a fork may not have.
+#
+# Install note: the APK is signed with a different key than upstream's, so Android makes you
+# uninstall the official iDroid first (its data, including the prepared firmware, goes with it).
+name: G52 experiment
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream release whose APK is patched
+        default: v0.11.0
+
+permissions:
+  contents: read
+
+env:
+  NDK_VERSION: 29.0.14206865
+  RVG_COMMITTED_METALLIBS: 1
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Toolchains
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -d "$NDK" ] || yes | "$SDKMANAGER" "ndk;$NDK_VERSION" >/dev/null
+          test -d "$NDK"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
+
+      - name: GPU sources (with this fork's patches)
+        run: |
+          scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          git -C work/src/metal2vulkan log --oneline -3 | cat
+          cd work/src/reims-vgpu
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+
+      - name: GPU library
+        run: |
+          scripts/build-gpu.sh lib
+          STRIP=$(echo "$ANDROID_NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip)
+          "$STRIP" --strip-debug build/gpu/dist/lib/libreims_vgpu.so
+          ls -l build/gpu/dist/lib/libreims_vgpu.so
+
+      - name: Official APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          mkdir -p dl
+          gh release download "$TAG" --repo tiann/iDroid --pattern '*.apk' --dir dl --clobber \
+            || gh release download "${TAG#v}" --repo tiann/iDroid --pattern '*.apk' --dir dl --clobber
+          ls -l dl
+          test "$(ls dl/*.apk | wc -l)" = 1
+
+      - name: Signing key (kept in this repository's cache, never published)
+        id: key
+        uses: actions/cache/restore@v6
+        with:
+          path: g52.keystore
+          key: g52-keystore-v1
+      - name: Make the key once
+        if: steps.key.outputs.cache-hit != 'true'
+        run: |
+          keytool -genkeypair -keystore g52.keystore -storepass g52experiment -keypass g52experiment \
+            -alias g52 -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=g52 experiment"
+      - uses: actions/cache/save@v6
+        if: steps.key.outputs.cache-hit != 'true'
+        with:
+          path: g52.keystore
+          key: g52-keystore-v1
+
+      - name: Swap the library, align, sign
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          cp dl/*.apk app.apk
+          zip -d app.apk 'META-INF/*' || true
+          mkdir -p stage/lib/arm64-v8a
+          cp build/gpu/dist/lib/libreims_vgpu.so stage/lib/arm64-v8a/
+          (cd stage && zip -X ../app.apk lib/arm64-v8a/libreims_vgpu.so)
+          unzip -v app.apk lib/arm64-v8a/libreims_vgpu.so
+          "$BT/zipalign" -p -f 4 app.apk aligned.apk
+          "$BT/apksigner" sign --ks g52.keystore --ks-pass pass:g52experiment --key-pass pass:g52experiment \
+            --out iDroid-g52-experiment.apk aligned.apk
+          "$BT/apksigner" verify --print-certs iDroid-g52-experiment.apk | head -3
+          ls -l iDroid-g52-experiment.apk
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: iDroid-g52-experiment
+          path: iDroid-g52-experiment.apk
+          retention-days: 7
+          if-no-files-found: error
+          
