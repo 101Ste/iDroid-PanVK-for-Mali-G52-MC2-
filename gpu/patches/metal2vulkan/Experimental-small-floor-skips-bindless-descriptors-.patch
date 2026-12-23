@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: g52-experiment <g52@example.invalid>
+Date: Wed, 23 Dec 2026 22:22:47 +0100
+Subject: [PATCH] Experimental: small floor skips bindless descriptors and asks
+ 384 threads
+
+---
+ crates/metal2vulkan-runtime/src/floor.rs | 44 ++++++++++++++++++++++--
+ 1 file changed, 42 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index f1affea99ed24dee9b2fb47f385a820d554a416c..dbd4b330b3efb093a0edea40bc58da4bfa0ecc6f 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1025,6 +1025,39 @@ pub(crate) const SMALL_WORKGROUP: u32 = 512;
+ /// Vulkan name: enabled where the device reports it, as ever.
+ pub(crate) const SMALL_WITHOUT: &str = "shaderOutputLayer";
+ 
++/// Experimental, for a device without bindless descriptors (Mali Bifrost, e.g. the G52): under
++/// the small floor ([`small`]), or with `M2V_NO_BINDLESS` set, the runtime starts without the
++/// descriptor-indexing and update-after-bind features of [`BINDLESS`] and their limits of
++/// [`BINDLESS_LIMITS`], and asks of a compute workgroup [`NO_BINDLESS_WORKGROUP`] threads. The
++/// translator's argument-buffer code still assumes those features, so output under this mode may
++/// be wrong or fault: it measures how far such a device gets, and is no support for it.
++pub(crate) fn no_bindless() -> bool {
++    static NO_BINDLESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *NO_BINDLESS.get_or_init(|| std::env::var_os("M2V_NO_BINDLESS").is_some() || small())
++}
++
++/// A compute workgroup's threads under [`no_bindless`]: the Mali-G52's own limit.
++pub(crate) const NO_BINDLESS_WORKGROUP: u32 = 384;
++
++/// The features of [`REQUIRED`] that [`no_bindless`] does without, by Vulkan name.
++pub(crate) const BINDLESS: &[&str] = &[
++    "runtimeDescriptorArray",
++    "descriptorBindingPartiallyBound",
++    "descriptorBindingUpdateUnusedWhilePending",
++    "descriptorBindingSampledImageUpdateAfterBind",
++    "descriptorBindingStorageImageUpdateAfterBind",
++    "descriptorBindingUniformTexelBufferUpdateAfterBind",
++    "descriptorBindingStorageTexelBufferUpdateAfterBind",
++];
++
++/// The limits of [`limits`] that [`no_bindless`] does without, by name prefix.
++pub(crate) const BINDLESS_LIMITS: &[&str] = &[
++    "maxPerStageDescriptorUpdateAfterBind",
++    "maxDescriptorSetUpdateAfterBind",
++    "maxPerStageUpdateAfterBindResources",
++    "maxUpdateAfterBindDescriptorsInAllPools",
++];
++
+ /// The feature device creation enables where the device reports it, for a vertex or
+ /// post-tessellation vertex function's `[[clip_distance]]` and the render encoder's depth-range
+ /// folding twin; the translator refuses clip distances on a device without it and the encoder
+@@ -1989,7 +2022,9 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+     for feature in REQUIRED.iter().chain(portability) {
+         if *(feature.field)(&mut reported) == vk::TRUE {
+             *(feature.field)(&mut features) = vk::TRUE;
+-        } else if !(small && vulkan_name(feature.member) == SMALL_WITHOUT) {
++        } else if !(small && vulkan_name(feature.member) == SMALL_WITHOUT)
++            && !(no_bindless() && BINDLESS.contains(&vulkan_name(feature.member).as_str()))
++        {
+             missing.push(Missing::Feature {
+                 structure: feature.structure,
+                 member: vulkan_name(feature.member),
+@@ -1997,7 +2032,12 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+         }
+     }
+     for (name, value, needed) in limits(device) {
+-        let needed = if small && name.starts_with("maxComputeWorkGroup") {
++        if no_bindless() && BINDLESS_LIMITS.iter().any(|p| name.starts_with(*p)) {
++            continue;
++        }
++        let needed = if no_bindless() && name.starts_with("maxComputeWorkGroup") {
++            needed.min(NO_BINDLESS_WORKGROUP)
++        } else if small && name.starts_with("maxComputeWorkGroup") {
+             needed.min(SMALL_WORKGROUP)
+         } else {
+             needed
